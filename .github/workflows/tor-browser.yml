@@ -295,8 +295,8 @@ jobs:
               --no-first-run --no-default-browser-check --password-store=basic \
               --proxy-server="socks5://127.0.0.1:${TOR_SOCKS_PORT:-9050}" \
               --proxy-bypass-list="<-loopback>" \
-              --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
               --disable-quic \
+              --disable-features=Translate,TranslateUI \
               --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
               --window-position=0,0 --window-size=1440,900 --start-maximized \
               --disable-crash-reporter --disable-breakpad \
