@@ -125,7 +125,9 @@ jobs:
           let password = qs.get('password') || '';
           const wsUrl = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/websockify';
           status('连接中…');
-          rfb = new RFB(document.getElementById('screen'), wsUrl, { credentials: { password }, qualityLevel: 3, compressionLevel: 2 });
+          const rfbOpts = { qualityLevel: 3, compressionLevel: 2 };
+          if (password) rfbOpts.credentials = { password };
+          rfb = new RFB(document.getElementById('screen'), wsUrl, rfbOpts);
           rfb.scaleViewport = true;
           rfb.resizeSession = false;
           rfb.addEventListener('connect', () => status('已连接 · 浏览器流量全部经 Tor'));
@@ -135,7 +137,8 @@ jobs:
           });
           rfb.addEventListener('credentialsrequired', () => {
             const p = prompt('请输入 VNC 密码：');
-            rfb.sendCredentials({ password: p || '' });
+            if (p === null) { status('需要 VNC 密码才能连接'); return; }
+            rfb.sendCredentials({ password: p });
           });
           rfb.addEventListener('clipboard', (e) => {
             const text = e.detail.text || '';
