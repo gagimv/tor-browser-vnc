@@ -247,13 +247,13 @@ jobs:
           export GLFW_IM_MODULE=ibus
 
           if ! pgrep -x Xvfb >/dev/null 2>&1; then
-            Xvfb "${DISPLAY}" -screen 0 "${SCREEN:-1440x900x24}" -nolisten tcp -ac > /tmp/xvfb.log 2>&1 &
+            nohup Xvfb "${DISPLAY}" -screen 0 "${SCREEN:-1440x900x24}" -nolisten tcp -ac > /tmp/xvfb.log 2>&1 &
             echo $! > /tmp/xvfb.pid
             for i in $(seq 1 50); do [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ] && break; sleep 0.2; done
           fi
 
           if ! pgrep -x openbox >/dev/null 2>&1; then
-            openbox > /tmp/openbox.log 2>&1 &
+            nohup openbox > /tmp/openbox.log 2>&1 &
             echo $! > /tmp/openbox.pid
           fi
 
@@ -268,7 +268,7 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS
 
           if ! pgrep -x fcitx5 >/dev/null 2>&1; then
-            fcitx5 -d --replace > /tmp/fcitx5.log 2>&1 &
+            nohup fcitx5 -d --replace > /tmp/fcitx5.log 2>&1 &
             sleep 1
           fi
           if command -v fcitx5-remote >/dev/null 2>&1; then
@@ -278,15 +278,15 @@ jobs:
           if ! pgrep -x x11vnc >/dev/null 2>&1; then
             VNC_PW=$(cat /tmp/vnc-password 2>/dev/null || true)
             if [ -n "$VNC_PW" ]; then
-              x11vnc -display "$DISPLAY" -forever -shared -rfbport "${VNC_PORT:-5900}" -noxdamage -xkb -passwd "$VNC_PW" > /tmp/x11vnc.log 2>&1 &
+              nohup x11vnc -display "$DISPLAY" -forever -shared -rfbport "${VNC_PORT:-5900}" -noxdamage -xkb -passwd "$VNC_PW" > /tmp/x11vnc.log 2>&1 &
             else
-              x11vnc -display "$DISPLAY" -forever -shared -rfbport "${VNC_PORT:-5900}" -noxdamage -xkb > /tmp/x11vnc.log 2>&1 &
+              nohup x11vnc -display "$DISPLAY" -forever -shared -rfbport "${VNC_PORT:-5900}" -noxdamage -xkb > /tmp/x11vnc.log 2>&1 &
             fi
             echo $! > /tmp/x11vnc.pid
           fi
 
           if ! pgrep -x tor >/dev/null 2>&1; then
-            tor --SocksPort "127.0.0.1:${TOR_SOCKS_PORT:-9050}" > /tmp/tor.log 2>&1 &
+            nohup tor --SocksPort "127.0.0.1:${TOR_SOCKS_PORT:-9050}" > /tmp/tor.log 2>&1 &
             echo $! > /tmp/tor.pid
           fi
           tor_ok=0
@@ -311,7 +311,7 @@ jobs:
               echo "::warning::获取 ruoyi-deploy 默认页面失败：$(cat /tmp/default-url.err 2>/dev/null | head -2)"
             fi
             echo "默认页面：$URL"
-            chromium \
+            nohup chromium \
               --no-sandbox --test-type --disable-dev-shm-usage --disable-gpu \
               --user-data-dir=/tmp/chromium-profile \
               --no-first-run --no-default-browser-check --password-store=basic \
@@ -362,9 +362,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          websockify --web /opt/web "${WEB_PORT}" "127.0.0.1:${VNC_PORT}" > /tmp/websockify.log 2>&1 &
+          nohup websockify --web /opt/web "${WEB_PORT}" "127.0.0.1:${VNC_PORT}" > /tmp/websockify.log 2>&1 &
           echo $! > /tmp/websockify.pid
-          cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_PORT}" > /tmp/tunnel.log 2>&1 &
+          nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_PORT}" > /tmp/tunnel.log 2>&1 &
           echo $! > /tmp/tunnel.pid
           url=""
           for i in $(seq 1 60); do
@@ -401,6 +401,7 @@ jobs:
             -d "{\"ref\":\"${GITHUB_SHA}\",\"environment\":\"vnc-public\",\"auto_merge\":false,\"required_contexts\":[]}" \
             | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])' 2>/dev/null || true)
           if [ -n "${dep_id:-}" ]; then
+            echo "${dep_id}" > /tmp/vnc-dep-id
             curl -fsSL -X POST \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
@@ -465,12 +466,12 @@ jobs:
             fi
             if ! kill -0 "$(cat /tmp/websockify.pid 2>/dev/null || echo 0)" 2>/dev/null; then
               echo "[keepalive] 重启 websockify $(date -u +%FT%TZ)"
-              websockify --web /opt/web "${WEB_PORT}" "127.0.0.1:${VNC_PORT}" > /tmp/websockify.log 2>&1 &
+              nohup websockify --web /opt/web "${WEB_PORT}" "127.0.0.1:${VNC_PORT}" > /tmp/websockify.log 2>&1 &
               echo $! > /tmp/websockify.pid
             fi
             if ! kill -0 "$(cat /tmp/tunnel.pid 2>/dev/null || echo 0)" 2>/dev/null; then
               echo "[keepalive] 重启 cloudflared $(date -u +%FT%TZ)"
-              cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_PORT}" > /tmp/tunnel.log 2>&1 &
+              nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_PORT}" > /tmp/tunnel.log 2>&1 &
               echo $! > /tmp/tunnel.pid
               new_url=""
               for i in $(seq 1 60); do
@@ -490,6 +491,14 @@ jobs:
                   echo "### 隧道重建（$(date -u +%FT%TZ)）"
                   echo "**新地址**：${new_access}"
                 } >> "$GITHUB_STEP_SUMMARY"
+                if [ -f /tmp/vnc-dep-id ] && [ -n "${GH_TOKEN:-}" ]; then
+                  api="${GITHUB_API_URL:-https://api.github.com}"
+                  curl -fsSL -X POST \
+                    -H "Authorization: Bearer ${GH_TOKEN}" \
+                    -H "Accept: application/vnd.github+json" \
+                    "${api}/repos/${GITHUB_REPOSITORY}/deployments/$(cat /tmp/vnc-dep-id)/statuses" \
+                    -d "{\"state\":\"success\",\"environment_url\":\"${new_access}\",\"description\":\"tor browser vnc (tunnel restarted)\"}" >/dev/null || true
+                fi
               fi
             fi
             sleep 30
