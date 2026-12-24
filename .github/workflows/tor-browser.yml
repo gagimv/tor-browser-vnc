@@ -311,6 +311,10 @@ jobs:
               echo "::warning::获取 ruoyi-deploy 默认页面失败：$(cat /tmp/default-url.err 2>/dev/null | head -2)"
             fi
             echo "默认页面：$URL"
+            if [ ! -f /tmp/chromium-profile/Default/Preferences ]; then
+              mkdir -p /tmp/chromium-profile/Default
+              printf '%s' '{"translate":{"enabled":false},"intl":{"accept_languages":"zh-CN,zh,en"}}' > /tmp/chromium-profile/Default/Preferences
+            fi
             nohup chromium \
               --no-sandbox --test-type --disable-dev-shm-usage --disable-gpu \
               --user-data-dir=/tmp/chromium-profile \
@@ -459,7 +463,20 @@ jobs:
         run: |
           set -uo pipefail
           deadline=$(( $(date +%s) + 20700 ))
+          tick=0
           while [ "$(date +%s)" -lt "$deadline" ]; do
+            tick=$((tick + 1))
+            if [ $((tick % 10)) -eq 0 ] && [ -n "${GH_TOKEN:-}" ]; then
+              if python3 /opt/get_ruoyi_url.py > /tmp/default-url.next 2>/dev/null && [ -s /tmp/default-url.next ]; then
+                new_def=$(cat /tmp/default-url.next)
+                old_def=$(cat /tmp/default-url 2>/dev/null || true)
+                if [ "$new_def" != "$old_def" ]; then
+                  cp /tmp/default-url.next /tmp/default-url
+                  echo "[keepalive] ruoyi-deploy 默认页面已更新：$new_def（浏览器下次重启时生效）"
+                fi
+              fi
+              rm -f /tmp/default-url.next
+            fi
             if ! pgrep -x Xvfb >/dev/null 2>&1 || ! pgrep -x x11vnc >/dev/null 2>&1 || ! pgrep -x fcitx5 >/dev/null 2>&1 || ! pgrep -x tor >/dev/null 2>&1 || ! pgrep -f "/usr/lib/chromium/chromium" >/dev/null 2>&1; then
               echo "[keepalive] 桌面组件缺失，自愈重启 $(date -u +%FT%TZ)"
               bash /opt/start-desktop.sh || true
