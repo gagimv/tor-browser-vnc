@@ -60,8 +60,9 @@ jobs:
       - name: Configure fcitx5 Chinese input
         run: |
           set -euo pipefail
-          mkdir -p /root/.config/fcitx5
-          cat > /root/.config/fcitx5/profile <<'EOF'
+          CFG_DIR="${HOME:-/root}/.config/fcitx5"
+          mkdir -p "$CFG_DIR"
+          cat > "$CFG_DIR/profile" <<'EOF'
           [Groups/0]
           Name=Default
           Default Layout=us
@@ -78,11 +79,16 @@ jobs:
           [GroupOrder]
           0=Default
           EOF
-          cat > /root/.config/fcitx5/config <<'EOF'
+          cat > "$CFG_DIR/config" <<'EOF'
           [Hotkey/TriggerKeys]
           0=Control+space
           1=Zenkaku_Hankaku
           EOF
+          if [ "$CFG_DIR" != "/root/.config/fcitx5" ]; then
+            mkdir -p /root/.config/fcitx5
+            cp -f "$CFG_DIR/profile" "$CFG_DIR/config" /root/.config/fcitx5/
+          fi
+          echo "fcitx5 配置写入：$CFG_DIR"
 
       - name: Prepare noVNC page and startup scripts
         run: |
@@ -232,6 +238,8 @@ jobs:
           set -uo pipefail
           export DISPLAY="${DISPLAY:-:1}"
           export LANG=C.UTF-8
+          export XDG_RUNTIME_DIR=/tmp/xdg-runtime
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
           export GTK_IM_MODULE=fcitx
           export QT_IM_MODULE=fcitx
           export XMODIFIERS=@im=fcitx
@@ -311,6 +319,7 @@ jobs:
               --proxy-bypass-list="<-loopback>" \
               --disable-quic \
               --disable-features=Translate,TranslateUI \
+              --disable-translate --lang=zh-CN \
               --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
               --window-position=0,0 --window-size=1440,900 --start-maximized \
               --disable-crash-reporter --disable-breakpad \
