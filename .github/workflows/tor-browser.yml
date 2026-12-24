@@ -1,0 +1,471 @@
+name: tor-browser-vnc
+
+# 公开仓库：GitHub Actions 上跑一台 Arch Linux 桌面（Xvfb + openbox + fcitx5 + Chromium），
+# 浏览器所有流量经 Tor SOCKS5（127.0.0.1:9050）；通过 noVNC + Cloudflare Quick Tunnel 在浏览器里访问。
+# 默认页面从 gagimv/ruoyi-deploy 最新 ruoyi-public deployment 的 environment_url 获取。
+# VNC 支持 fcitx5 中文拼音输入法（Ctrl+Space 切换）与 Ctrl+V 直接粘贴本地剪贴板。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/tor-browser.yml"
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: tor-browser-vnc
+  cancel-in-progress: true
+
+env:
+  DISPLAY: ":1"
+  SCREEN: "1440x900x24"
+  VNC_PORT: "5900"
+  WEB_PORT: "6080"
+  TOR_SOCKS_PORT: "9050"
+
+jobs:
+  browser:
+    name: archlinux + tor + chromium + novnc
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    container:
+      image: archlinux:latest
+      options: --shm-size=1g
+
+    steps:
+      - name: Install packages (Arch Linux)
+        run: |
+          set -euo pipefail
+          pacman -Sy --noconfirm --needed archlinux-keyring
+          pacman -Su --noconfirm
+          pacman -S --noconfirm --needed \
+            ca-certificates procps-ng \
+            xorg-server-xvfb x11vnc openbox \
+            chromium tor \
+            fcitx5 fcitx5-chinese-addons fcitx5-gtk fcitx5-qt \
+            noto-fonts-cjk \
+            dbus python python-pip curl xclip tzdata
+          pip install --break-system-packages --no-cache-dir websockify
+          curl -fsSL -o /tmp/novnc.tar.gz https://github.com/novnc/noVNC/archive/refs/tags/v1.7.0.tar.gz
+          mkdir -p /opt/novnc
+          tar -xzf /tmp/novnc.tar.gz -C /opt/novnc --strip-components=1
+          curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Configure fcitx5 Chinese input
+        run: |
+          set -euo pipefail
+          mkdir -p /root/.config/fcitx5
+          cat > /root/.config/fcitx5/profile <<'EOF'
+          [Groups/0]
+          Name=Default
+          Default Layout=us
+          DefaultIM=pinyin
+
+          [Groups/0/Items/0]
+          Name=keyboard-us
+          Layout=
+
+          [Groups/0/Items/1]
+          Name=pinyin
+          Layout=
+
+          [GroupOrder]
+          0=Default
+          EOF
+          cat > /root/.config/fcitx5/config <<'EOF'
+          [Hotkey/TriggerKeys]
+          0=Control+space
+          1=Zenkaku_Hankaku
+          EOF
+
+      - name: Prepare noVNC page and startup scripts
+        run: |
+          set -euo pipefail
+          mkdir -p /opt/web
+          ln -sfn /opt/novnc/core /opt/web/core
+          ln -sfn /opt/novnc/vendor /opt/web/vendor
+          cat > /opt/web/index.html <<'EOF'
+          <!DOCTYPE html>
+          <html lang="zh-CN">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Tor Browser · Arch Linux VNC</title>
+          <style>
+            html,body{margin:0;height:100%;background:#0b1020;color:#e6edf3;font-family:system-ui,"Noto Sans CJK SC",sans-serif;overflow:hidden}
+            #bar{height:38px;display:flex;align-items:center;gap:8px;padding:0 10px;background:#111827;border-bottom:1px solid #1f2937;font-size:12px;box-sizing:border-box}
+            #status{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af}
+            button{background:#1f2937;color:#e6edf3;border:1px solid #374151;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer}
+            button:hover{background:#374151}
+            #screen{position:absolute;top:38px;left:0;right:0;bottom:0;background:#000}
+            #tip{position:absolute;bottom:8px;left:8px;background:rgba(0,0,0,.65);color:#d1d5db;font-size:12px;padding:4px 8px;border-radius:6px;pointer-events:none;z-index:5}
+            #toast{position:absolute;top:48px;left:50%;transform:translateX(-50%);background:rgba(17,24,39,.95);border:1px solid #374151;padding:6px 12px;border-radius:8px;font-size:12px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:5}
+          </style>
+          <script type="module">
+          import RFB from './core/rfb.js';
+          let rfb, remoteClipboard = '';
+          const statusEl = document.getElementById('status');
+          const toastEl = document.getElementById('toast');
+          function toast(t){ toastEl.textContent=t; toastEl.style.opacity='1'; clearTimeout(window.__tt); window.__tt=setTimeout(()=>toastEl.style.opacity='0',1800); }
+          function status(t){ statusEl.textContent=t; }
+          const qs = new URLSearchParams(location.search);
+          let password = qs.get('password') || '';
+          const wsUrl = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/websockify';
+          status('连接中…');
+          rfb = new RFB(document.getElementById('screen'), wsUrl, { credentials: { password } });
+          rfb.scaleViewport = true;
+          rfb.resizeSession = false;
+          rfb.addEventListener('connect', () => status('已连接 · 浏览器流量全部经 Tor'));
+          rfb.addEventListener('disconnect', (e) => {
+            status(e.detail.clean ? '已断开' : '连接异常，正在重连…');
+            setTimeout(() => location.reload(), 2000);
+          });
+          rfb.addEventListener('credentialsrequired', () => {
+            const p = prompt('请输入 VNC 密码：');
+            rfb.sendCredentials({ password: p || '' });
+          });
+          rfb.addEventListener('clipboard', (e) => {
+            const text = e.detail.text || '';
+            remoteClipboard = text;
+            if (text) navigator.clipboard.writeText(text).catch(()=>{});
+          });
+          function sendCtrlV(){
+            rfb.sendKey(0xFFE3, 'ControlLeft', true);
+            rfb.sendKey(0x76, 'KeyV', true);
+            rfb.sendKey(0x76, 'KeyV', false);
+            rfb.sendKey(0xFFE3, 'ControlLeft', false);
+          }
+          async function pasteLocal(){
+            let text = '';
+            try { text = await navigator.clipboard.readText(); } catch(e) { text = remoteClipboard; }
+            if (!text) { toast('本地剪贴板为空，请允许浏览器读取剪贴板'); return; }
+            rfb.clipboardPasteFrom(text);
+            setTimeout(sendCtrlV, 120);
+            toast('已把本地剪贴板粘贴到远程');
+          }
+          window.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+              pasteLocal();
+            }
+          }, true);
+          document.getElementById('pasteBtn').addEventListener('click', pasteLocal);
+          document.getElementById('cadBtn').addEventListener('click', () => rfb.sendCtrlAltDel());
+          document.getElementById('fsBtn').addEventListener('click', () => {
+            if (document.fullscreenElement) document.exitFullscreen();
+            else document.documentElement.requestFullscreen();
+          });
+          </script>
+          </head>
+          <body>
+          <div id="bar">
+            <span id="status">加载中…</span>
+            <button id="pasteBtn" title="读取本地剪贴板并直接粘贴到远程（Ctrl+V）">粘贴本地剪贴板</button>
+            <button id="cadBtn">Ctrl+Alt+Del</button>
+            <button id="fsBtn">全屏</button>
+          </div>
+          <div id="screen"></div>
+          <div id="tip">Ctrl+V 直接粘贴本地剪贴板 · Ctrl+Space 切换中文输入法（fcitx5 拼音）</div>
+          <div id="toast"></div>
+          </body>
+          </html>
+          EOF
+
+          cat > /opt/get_ruoyi_url.py <<'EOF'
+          #!/usr/bin/env python3
+          import json
+          import sys
+          import urllib.request
+
+          API = "https://api.github.com/repos/gagimv/ruoyi-deploy"
+          HEADERS = {"User-Agent": "tor-browser-vnc", "Accept": "application/vnd.github+json"}
+
+          def get(url):
+              req = urllib.request.Request(url, headers=HEADERS)
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  return json.load(r)
+
+          def main():
+              deps = get(API + "/deployments?environment=ruoyi-public&per_page=20")
+              for want_success in (True, False):
+                  for d in deps:
+                      try:
+                          sts = get(API + "/deployments/%s/statuses?per_page=10" % d["id"])
+                      except Exception:
+                          continue
+                      for s in sts:
+                          url = s.get("environment_url")
+                          if not url:
+                              continue
+                          if want_success and s.get("state") != "success":
+                              continue
+                          print(url)
+                          return 0
+              return 1
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          EOF
+          chmod +x /opt/get_ruoyi_url.py
+
+          cat > /opt/start-desktop.sh <<'EOF'
+          #!/bin/bash
+          # 启动/自愈：Xvfb + openbox + dbus + fcitx5 + x11vnc + tor + chromium
+          set -uo pipefail
+          export DISPLAY="${DISPLAY:-:1}"
+          export LANG=C.UTF-8
+          export GTK_IM_MODULE=fcitx
+          export QT_IM_MODULE=fcitx
+          export XMODIFIERS=@im=fcitx
+          export SDL_IM_MODULE=fcitx
+          export GLFW_IM_MODULE=ibus
+
+          if ! pgrep -x Xvfb >/dev/null 2>&1; then
+            Xvfb "${DISPLAY}" -screen 0 "${SCREEN:-1440x900x24}" -nolisten tcp -ac > /tmp/xvfb.log 2>&1 &
+            echo $! > /tmp/xvfb.pid
+            for i in $(seq 1 50); do [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ] && break; sleep 0.2; done
+          fi
+
+          if ! pgrep -x openbox >/dev/null 2>&1; then
+            openbox > /tmp/openbox.log 2>&1 &
+            echo $! > /tmp/openbox.pid
+          fi
+
+          if [ ! -f /tmp/dbus.env ] || ! pgrep -x dbus-daemon >/dev/null 2>&1; then
+            info=$(dbus-daemon --session --fork --print-address=1 --print-pid=1)
+            addr=$(echo "$info" | sed -n 1p)
+            pid=$(echo "$info" | sed -n 2p)
+            printf 'export DBUS_SESSION_BUS_ADDRESS=%q\n' "$addr" > /tmp/dbus.env
+            echo "$pid" > /tmp/dbus.pid
+          fi
+          . /tmp/dbus.env
+          export DBUS_SESSION_BUS_ADDRESS
+
+          if ! pgrep -x fcitx5 >/dev/null 2>&1; then
+            fcitx5 -d --replace > /tmp/fcitx5.log 2>&1 &
+            sleep 1
+          fi
+          if command -v fcitx5-remote >/dev/null 2>&1; then
+            echo "fcitx5 当前输入法：$(fcitx5-remote -n 2>&1 || true)"
+          fi
+
+          if ! pgrep -x x11vnc >/dev/null 2>&1; then
+            VNC_PW=$(cat /tmp/vnc-password 2>/dev/null || true)
+            if [ -n "$VNC_PW" ]; then
+              x11vnc -display "$DISPLAY" -forever -shared -rfbport "${VNC_PORT:-5900}" -noxdamage -xkb -passwd "$VNC_PW" > /tmp/x11vnc.log 2>&1 &
+            else
+              x11vnc -display "$DISPLAY" -forever -shared -rfbport "${VNC_PORT:-5900}" -noxdamage -xkb > /tmp/x11vnc.log 2>&1 &
+            fi
+            echo $! > /tmp/x11vnc.pid
+          fi
+
+          if ! pgrep -x tor >/dev/null 2>&1; then
+            tor --SocksPort "127.0.0.1:${TOR_SOCKS_PORT:-9050}" > /tmp/tor.log 2>&1 &
+            echo $! > /tmp/tor.pid
+          fi
+          tor_ok=0
+          for i in $(seq 1 60); do
+            if grep -q "Bootstrapped 100%" /tmp/tor.log 2>/dev/null; then tor_ok=1; break; fi
+            if curl -fsS --max-time 8 --socks5-hostname "127.0.0.1:${TOR_SOCKS_PORT:-9050}" https://check.torproject.org/api/ip -o /tmp/tor-ip.json 2>/dev/null; then tor_ok=1; break; fi
+            sleep 2
+          done
+          if [ "$tor_ok" -eq 1 ]; then
+            echo "✓ Tor 已就绪：$(cat /tmp/tor-ip.json 2>/dev/null || echo bootstrapped)"
+          else
+            echo "::warning::Tor 尚未完成引导（浏览器仍会使用 SOCKS5，稍后自动可用）"
+          fi
+
+          if ! pgrep -f "/usr/lib/chromium/chromium" >/dev/null 2>&1; then
+            if [ ! -s /tmp/default-url ]; then
+              python3 /opt/get_ruoyi_url.py > /tmp/default-url 2>/tmp/default-url.err || true
+            fi
+            URL=$(cat /tmp/default-url 2>/dev/null || true)
+            [ -n "$URL" ] || URL="https://check.torproject.org/"
+            echo "默认页面：$URL"
+            chromium \
+              --no-sandbox --disable-dev-shm-usage --disable-gpu \
+              --user-data-dir=/tmp/chromium-profile \
+              --no-first-run --no-default-browser-check --password-store=basic \
+              --proxy-server="socks5://127.0.0.1:${TOR_SOCKS_PORT:-9050}" \
+              --proxy-bypass-list="<-loopback>" \
+              --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
+              --disable-quic \
+              --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
+              --window-position=0,0 --window-size=1440,900 --start-maximized \
+              --disable-crash-reporter --disable-breakpad \
+              "$URL" > /tmp/chromium.log 2>&1 &
+            echo $! > /tmp/chromium.pid
+          fi
+          EOF
+          chmod +x /opt/start-desktop.sh
+
+      - name: Generate VNC password
+        env:
+          VNC_PASSWORD_SECRET: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${VNC_PASSWORD_SECRET:-}" ]; then
+            printf '%s' "${VNC_PASSWORD_SECRET}" > /tmp/vnc-password
+            echo "VNC_PW_FROM_SECRET=1" >> "$GITHUB_ENV"
+          else
+            PW=$(python3 -c "import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(8)))")
+            printf '%s' "$PW" > /tmp/vnc-password
+            echo "VNC_PW_FROM_SECRET=0" >> "$GITHUB_ENV"
+          fi
+
+      - name: Start desktop (Xvfb + fcitx5 + x11vnc + Tor + Chromium)
+        run: |
+          set -euo pipefail
+          bash /opt/start-desktop.sh
+          sleep 5
+          pgrep -x Xvfb >/dev/null || { echo "::error::Xvfb 未启动"; tail -30 /tmp/xvfb.log; exit 1; }
+          pgrep -x x11vnc >/dev/null || { echo "::error::x11vnc 未启动"; tail -30 /tmp/x11vnc.log; exit 1; }
+          pgrep -x fcitx5 >/dev/null || { echo "::error::fcitx5 未启动"; tail -30 /tmp/fcitx5.log; exit 1; }
+          pgrep -x tor >/dev/null || { echo "::error::tor 未启动"; tail -30 /tmp/tor.log; exit 1; }
+          pgrep -f "/usr/lib/chromium/chromium" >/dev/null || { echo "::error::chromium 未启动"; tail -30 /tmp/chromium.log; exit 1; }
+          echo "✓ 桌面栈已启动（默认页面：$(cat /tmp/default-url 2>/dev/null || echo fallback)）"
+
+      - name: Start noVNC + Cloudflare Quick Tunnel + publish URL
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          websockify --web /opt/web "${WEB_PORT}" "127.0.0.1:${VNC_PORT}" > /tmp/websockify.log 2>&1 &
+          echo $! > /tmp/websockify.pid
+          cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_PORT}" > /tmp/tunnel.log 2>&1 &
+          echo $! > /tmp/tunnel.pid
+          url=""
+          for i in $(seq 1 60); do
+            url=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
+            [ -n "$url" ] && break
+            sleep 2
+          done
+          [ -n "$url" ] || { echo "::error::Cloudflare Quick Tunnel 未返回地址"; tail -40 /tmp/tunnel.log; exit 1; }
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${url}/" || true)
+            [ "$code" = "200" ] && break
+            sleep 2
+          done
+          echo "PUBLIC_URL=${url}" >> "$GITHUB_ENV"
+          echo "ACCESS_CODE=${code}" >> "$GITHUB_ENV"
+
+          PW=$(cat /tmp/vnc-password)
+          if [ "${VNC_PW_FROM_SECRET:-0}" = "1" ]; then
+            ACCESS_URL="${url}/"
+            PW_SHOW="仓库 Secret VNC_PASSWORD"
+          else
+            ACCESS_URL="${url}/?password=${PW}"
+            PW_SHOW="${PW}"
+          fi
+          echo "ACCESS_URL=${ACCESS_URL}" >> "$GITHUB_ENV"
+          echo "VNC_PW_SHOW=${PW_SHOW}" >> "$GITHUB_ENV"
+
+          # 发布为本仓库 deployment（environment=vnc-public），方便从 Environments 页面直接拿地址
+          api="${GITHUB_API_URL:-https://api.github.com}"
+          dep_id=$(curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${api}/repos/${GITHUB_REPOSITORY}/deployments" \
+            -d "{\"ref\":\"${GITHUB_SHA}\",\"environment\":\"vnc-public\",\"auto_merge\":false,\"required_contexts\":[]}" \
+            | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])' 2>/dev/null || true)
+          if [ -n "${dep_id:-}" ]; then
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${api}/repos/${GITHUB_REPOSITORY}/deployments/${dep_id}/statuses" \
+              -d "{\"state\":\"success\",\"environment_url\":\"${ACCESS_URL}\",\"description\":\"tor browser vnc\"}" >/dev/null || true
+            echo "✓ VNC 入口已发布为 deployment #${dep_id}"
+          else
+            echo "::warning::deployment 发布失败（不影响访问）"
+          fi
+
+          {
+            echo "## Tor Browser · Arch Linux VNC"
+            echo ""
+            echo "**访问地址（点击即用）**：${ACCESS_URL}"
+            echo ""
+            echo "- VNC 密码：${PW_SHOW}"
+            echo "- 默认页面：$(cat /tmp/default-url 2>/dev/null || echo fallback)"
+            echo "- 浏览器流量：全部经 Tor（SOCKS5 127.0.0.1:${TOR_SOCKS_PORT}）"
+            echo "- 中文输入：远程 Ctrl+Space 切换 fcitx5 拼音（候选窗在远程屏幕内）"
+            echo "- 直接粘贴：在页面按 Ctrl+V，或点「粘贴本地剪贴板」按钮（首次需允许读取剪贴板）"
+            echo "- 访问地址为临时 trycloudflare.com 域名，本轮 run 结束即失效；每次 run 都会换新地址。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "=========================================================="
+          echo "  ✓ VNC 访问地址：${ACCESS_URL}"
+          echo "  VNC 密码：${PW_SHOW}"
+          echo "  默认页面：$(cat /tmp/default-url 2>/dev/null || echo fallback)"
+          echo "  （Summary 面板也能看到，可点击）"
+          echo "=========================================================="
+
+      - name: Verify Tor + browser
+        run: |
+          set -uo pipefail
+          echo "=== Tor 出口 IP ==="
+          curl -fsS --max-time 20 --socks5-hostname "127.0.0.1:${TOR_SOCKS_PORT}" https://check.torproject.org/api/ip || echo "(check.torproject.org 探测失败)"
+          echo
+          DEFAULT_URL=$(cat /tmp/default-url 2>/dev/null || true)
+          if [ -n "${DEFAULT_URL:-}" ]; then
+            echo "=== 经 Tor 访问默认页面：${DEFAULT_URL} ==="
+            code=$(curl -s --max-time 45 --socks5-hostname "127.0.0.1:${TOR_SOCKS_PORT}" -o /dev/null -w '%{http_code}' "${DEFAULT_URL}" || true)
+            echo "HTTP ${code}"
+          fi
+          echo "=== Chromium 进程 ==="
+          pgrep -af "/usr/lib/chromium/chromium" | head -3 || echo "(未运行)"
+          echo "=== fcitx5 ==="
+          [ -f /tmp/dbus.env ] && . /tmp/dbus.env
+          fcitx5-remote -n 2>&1 || true
+          echo "=== 隧道 HTTP ==="
+          echo "${PUBLIC_URL:-}/ -> ${ACCESS_CODE:-unknown}"
+
+      - name: Keepalive
+        env:
+          VNC_PW_FROM_SECRET: ${{ env.VNC_PW_FROM_SECRET }}
+        run: |
+          set -uo pipefail
+          deadline=$(( $(date +%s) + 20700 ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            if ! pgrep -x Xvfb >/dev/null 2>&1 || ! pgrep -x x11vnc >/dev/null 2>&1 || ! pgrep -x fcitx5 >/dev/null 2>&1 || ! pgrep -x tor >/dev/null 2>&1 || ! pgrep -f "/usr/lib/chromium/chromium" >/dev/null 2>&1; then
+              echo "[keepalive] 桌面组件缺失，自愈重启 $(date -u +%FT%TZ)"
+              bash /opt/start-desktop.sh || true
+            fi
+            if ! kill -0 "$(cat /tmp/websockify.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+              echo "[keepalive] 重启 websockify $(date -u +%FT%TZ)"
+              websockify --web /opt/web "${WEB_PORT}" "127.0.0.1:${VNC_PORT}" > /tmp/websockify.log 2>&1 &
+              echo $! > /tmp/websockify.pid
+            fi
+            if ! kill -0 "$(cat /tmp/tunnel.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+              echo "[keepalive] 重启 cloudflared $(date -u +%FT%TZ)"
+              cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_PORT}" > /tmp/tunnel.log 2>&1 &
+              echo $! > /tmp/tunnel.pid
+              new_url=""
+              for i in $(seq 1 60); do
+                new_url=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
+                [ -n "$new_url" ] && break
+                sleep 2
+              done
+              if [ -n "$new_url" ]; then
+                if [ "${VNC_PW_FROM_SECRET:-0}" = "1" ]; then
+                  new_access="${new_url}/"
+                else
+                  new_access="${new_url}/?password=$(cat /tmp/vnc-password)"
+                fi
+                echo "::warning::VNC 隧道已重建，新地址：${new_access}"
+                {
+                  echo ""
+                  echo "### 隧道重建（$(date -u +%FT%TZ)）"
+                  echo "**新地址**：${new_access}"
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+            sleep 30
+          done
+          echo "keepalive 达到本轮时长上限，任务结束（可重新运行 workflow 获得新会话）"
