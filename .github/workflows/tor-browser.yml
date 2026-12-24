@@ -181,25 +181,36 @@ jobs:
           cat > /opt/get_ruoyi_url.py <<'EOF'
           #!/usr/bin/env python3
           import json
+          import os
           import sys
+          import time
           import urllib.request
 
           API = "https://api.github.com/repos/gagimv/ruoyi-deploy"
           HEADERS = {"User-Agent": "tor-browser-vnc", "Accept": "application/vnd.github+json"}
+          TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 
           def get(url):
-              req = urllib.request.Request(url, headers=HEADERS)
-              with urllib.request.urlopen(req, timeout=15) as r:
-                  return json.load(r)
+              last = None
+              for attempt in range(3):
+                  headers = dict(HEADERS)
+                  if TOKEN:
+                      headers["Authorization"] = "Bearer " + TOKEN
+                  req = urllib.request.Request(url, headers=headers)
+                  try:
+                      with urllib.request.urlopen(req, timeout=20) as r:
+                          return json.load(r)
+                  except Exception as e:
+                      last = e
+                      time.sleep(2 * (attempt + 1))
+              print("GET %s failed: %s" % (url, last), file=sys.stderr)
+              return None
 
           def main():
-              deps = get(API + "/deployments?environment=ruoyi-public&per_page=20")
+              deps = get(API + "/deployments?environment=ruoyi-public&per_page=20") or []
               for want_success in (True, False):
                   for d in deps:
-                      try:
-                          sts = get(API + "/deployments/%s/statuses?per_page=10" % d["id"])
-                      except Exception:
-                          continue
+                      sts = get(API + "/deployments/%s/statuses?per_page=10" % d["id"]) or []
                       for s in sts:
                           url = s.get("environment_url")
                           if not url:
@@ -287,10 +298,13 @@ jobs:
               python3 /opt/get_ruoyi_url.py > /tmp/default-url 2>/tmp/default-url.err || true
             fi
             URL=$(cat /tmp/default-url 2>/dev/null || true)
-            [ -n "$URL" ] || URL="https://check.torproject.org/"
+            if [ -z "$URL" ]; then
+              URL="https://check.torproject.org/"
+              echo "::warning::获取 ruoyi-deploy 默认页面失败：$(cat /tmp/default-url.err 2>/dev/null | head -2)"
+            fi
             echo "默认页面：$URL"
             chromium \
-              --no-sandbox --disable-dev-shm-usage --disable-gpu \
+              --no-sandbox --test-type --disable-dev-shm-usage --disable-gpu \
               --user-data-dir=/tmp/chromium-profile \
               --no-first-run --no-default-browser-check --password-store=basic \
               --proxy-server="socks5://127.0.0.1:${TOR_SOCKS_PORT:-9050}" \
@@ -321,6 +335,8 @@ jobs:
           fi
 
       - name: Start desktop (Xvfb + fcitx5 + x11vnc + Tor + Chromium)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           bash /opt/start-desktop.sh
@@ -429,6 +445,7 @@ jobs:
       - name: Keepalive
         env:
           VNC_PW_FROM_SECRET: ${{ env.VNC_PW_FROM_SECRET }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
           deadline=$(( $(date +%s) + 20700 ))
