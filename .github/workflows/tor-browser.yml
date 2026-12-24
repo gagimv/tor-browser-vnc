@@ -152,7 +152,7 @@ jobs:
             try { text = await navigator.clipboard.readText(); } catch(e) { text = remoteClipboard; }
             if (!text) { toast('本地剪贴板为空，请允许浏览器读取剪贴板'); return; }
             rfb.clipboardPasteFrom(text);
-            setTimeout(sendCtrlV, 120);
+            setTimeout(sendCtrlV, 400);
             toast('已把本地剪贴板粘贴到远程');
           }
           window.addEventListener('keydown', (e) => {
