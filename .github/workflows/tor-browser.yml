@@ -1,7 +1,7 @@
 name: tor-browser-vnc
 
 # 公开仓库：GitHub Actions 上跑一台 Arch Linux 桌面（Xvfb + openbox + fcitx5 + Chromium），
-# 浏览器所有流量经 Tor SOCKS5（127.0.0.1:9050）；通过 noVNC + Cloudflare Quick Tunnel 在浏览器里访问。
+# 浏览器所有流量经 Tor SOCKS5（127.0.0.1:9050）；通过 noVNC + 固定 Cloudflare Tunnel（域名来自仓库 Variable TORWEB_HOST）访问。
 # 默认页面从 gagimv/ruoyi-deploy 最新 ruoyi-public deployment 的 environment_url 获取。
 # VNC 支持 fcitx5 中文拼音输入法（Ctrl+Space 切换）与 Ctrl+V 直接粘贴本地剪贴板。
 
@@ -22,10 +22,11 @@ concurrency:
 
 env:
   DISPLAY: ":1"
-  SCREEN: "1440x900x24"
+  SCREEN: "1280x720x24"
   VNC_PORT: "5900"
   WEB_PORT: "6080"
   TOR_SOCKS_PORT: "9050"
+  TORWEB_HOST: ${{ vars.TORWEB_HOST }}
 
 jobs:
   browser:
@@ -124,7 +125,7 @@ jobs:
           let password = qs.get('password') || '';
           const wsUrl = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/websockify';
           status('连接中…');
-          rfb = new RFB(document.getElementById('screen'), wsUrl, { credentials: { password } });
+          rfb = new RFB(document.getElementById('screen'), wsUrl, { credentials: { password }, qualityLevel: 3, compressionLevel: 2 });
           rfb.scaleViewport = true;
           rfb.resizeSession = false;
           rfb.addEventListener('connect', () => status('已连接 · 浏览器流量全部经 Tor'));
@@ -247,7 +248,7 @@ jobs:
           export GLFW_IM_MODULE=ibus
 
           if ! pgrep -x Xvfb >/dev/null 2>&1; then
-            nohup Xvfb "${DISPLAY}" -screen 0 "${SCREEN:-1440x900x24}" -nolisten tcp -ac > /tmp/xvfb.log 2>&1 &
+            nohup Xvfb "${DISPLAY}" -screen 0 "${SCREEN:-1280x720x24}" -nolisten tcp -ac > /tmp/xvfb.log 2>&1 &
             echo $! > /tmp/xvfb.pid
             for i in $(seq 1 50); do [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ] && break; sleep 0.2; done
           fi
@@ -325,7 +326,7 @@ jobs:
               --disable-features=Translate,TranslateUI \
               --disable-translate --lang=zh-CN \
               --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
-              --window-position=0,0 --window-size=1440,900 --start-maximized \
+              --window-position=0,0 --window-size=1280,720 --start-maximized \
               --disable-crash-reporter --disable-breakpad \
               "$URL" > /tmp/chromium.log 2>&1 &
             echo $! > /tmp/chromium.pid
@@ -361,79 +362,55 @@ jobs:
           pgrep -f "/usr/lib/chromium/chromium" >/dev/null || { echo "::error::chromium 未启动"; tail -30 /tmp/chromium.log; exit 1; }
           echo "✓ 桌面栈已启动（默认页面：$(cat /tmp/default-url 2>/dev/null || echo fallback)）"
 
-      - name: Start noVNC + Cloudflare Quick Tunnel + publish URL
+      - name: Start noVNC + fixed Cloudflare Tunnel
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
         run: |
           set -euo pipefail
+          [ -n "${TUNNEL_TOKEN:-}" ] || { echo "::error::缺少 secret TUNNEL_TOKEN（固定 Tunnel 令牌）"; exit 1; }
+          [ -n "${TORWEB_HOST:-}" ] || { echo "::error::缺少仓库 Variable TORWEB_HOST（固定域名）"; exit 1; }
           nohup websockify --web /opt/web "${WEB_PORT}" "127.0.0.1:${VNC_PORT}" > /tmp/websockify.log 2>&1 &
           echo $! > /tmp/websockify.pid
-          nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_PORT}" > /tmp/tunnel.log 2>&1 &
+          nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" > /tmp/tunnel.log 2>&1 &
           echo $! > /tmp/tunnel.pid
-          url=""
-          for i in $(seq 1 60); do
-            url=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
-            [ -n "$url" ] && break
+          ok=0
+          for i in $(seq 1 45); do
+            if grep -q "Registered tunnel connection" /tmp/tunnel.log 2>/dev/null; then ok=1; break; fi
+            if ! kill -0 "$(cat /tmp/tunnel.pid)" 2>/dev/null; then
+              echo "::error::cloudflared 进程退出"; tail -40 /tmp/tunnel.log; exit 1
+            fi
             sleep 2
           done
-          [ -n "$url" ] || { echo "::error::Cloudflare Quick Tunnel 未返回地址"; tail -40 /tmp/tunnel.log; exit 1; }
-          for i in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${url}/" || true)
-            [ "$code" = "200" ] && break
-            sleep 2
-          done
-          echo "PUBLIC_URL=${url}" >> "$GITHUB_ENV"
-          echo "ACCESS_CODE=${code}" >> "$GITHUB_ENV"
+          [ "$ok" -eq 1 ] || { echo "::error::固定 Tunnel 未注册连接"; tail -40 /tmp/tunnel.log; exit 1; }
+
+          PUBLIC_URL="https://${TORWEB_HOST}"
+          echo "PUBLIC_URL=${PUBLIC_URL}" >> "$GITHUB_ENV"
 
           PW=$(cat /tmp/vnc-password)
           if [ "${VNC_PW_FROM_SECRET:-0}" = "1" ]; then
-            ACCESS_URL="${url}/"
             PW_SHOW="仓库 Secret VNC_PASSWORD"
           else
-            ACCESS_URL="${url}/?password=${PW}"
             PW_SHOW="${PW}"
           fi
-          echo "ACCESS_URL=${ACCESS_URL}" >> "$GITHUB_ENV"
           echo "VNC_PW_SHOW=${PW_SHOW}" >> "$GITHUB_ENV"
-
-          # 发布为本仓库 deployment（environment=vnc-public），方便从 Environments 页面直接拿地址
-          api="${GITHUB_API_URL:-https://api.github.com}"
-          dep_id=$(curl -fsSL -X POST \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "${api}/repos/${GITHUB_REPOSITORY}/deployments" \
-            -d "{\"ref\":\"${GITHUB_SHA}\",\"environment\":\"vnc-public\",\"auto_merge\":false,\"required_contexts\":[]}" \
-            | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])' 2>/dev/null || true)
-          if [ -n "${dep_id:-}" ]; then
-            echo "${dep_id}" > /tmp/vnc-dep-id
-            curl -fsSL -X POST \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              "${api}/repos/${GITHUB_REPOSITORY}/deployments/${dep_id}/statuses" \
-              -d "{\"state\":\"success\",\"environment_url\":\"${ACCESS_URL}\",\"description\":\"tor browser vnc\"}" >/dev/null || true
-            echo "✓ VNC 入口已发布为 deployment #${dep_id}"
-          else
-            echo "::warning::deployment 发布失败（不影响访问）"
-          fi
 
           {
             echo "## Tor Browser · Arch Linux VNC"
             echo ""
-            echo "**访问地址（点击即用）**：${ACCESS_URL}"
-            echo ""
+            echo "- 访问入口：固定域名 \`https://<TORWEB_HOST>/\`（主机名来自仓库 Variable TORWEB_HOST，不在日志明文显示）"
             echo "- VNC 密码：${PW_SHOW}"
             echo "- 默认页面：$(cat /tmp/default-url 2>/dev/null || echo fallback)"
+            echo "- 分辨率/画质：1280x720，noVNC qualityLevel=3 / compressionLevel=2"
             echo "- 浏览器流量：全部经 Tor（SOCKS5 127.0.0.1:${TOR_SOCKS_PORT}）"
             echo "- 中文输入：远程 Ctrl+Space 切换 fcitx5 拼音（候选窗在远程屏幕内）"
             echo "- 直接粘贴：在页面按 Ctrl+V，或点「粘贴本地剪贴板」按钮（首次需允许读取剪贴板）"
-            echo "- 访问地址为临时 trycloudflare.com 域名，本轮 run 结束即失效；每次 run 都会换新地址。"
+            echo "- 固定 Tunnel 域名不随 run 变化；本轮 run 结束（约 5.7 小时）后入口失效，重跑 workflow 即可恢复。"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "=========================================================="
-          echo "  ✓ VNC 访问地址：${ACCESS_URL}"
+          echo "  ✓ 固定 Tunnel 已注册（域名来自仓库 Variable TORWEB_HOST）"
           echo "  VNC 密码：${PW_SHOW}"
           echo "  默认页面：$(cat /tmp/default-url 2>/dev/null || echo fallback)"
-          echo "  （Summary 面板也能看到，可点击）"
           echo "=========================================================="
 
       - name: Verify Tor + browser
@@ -453,13 +430,17 @@ jobs:
           echo "=== fcitx5 ==="
           [ -f /tmp/dbus.env ] && . /tmp/dbus.env
           fcitx5-remote -n 2>&1 || true
-          echo "=== 隧道 HTTP ==="
-          echo "${PUBLIC_URL:-}/ -> ${ACCESS_CODE:-unknown}"
+          echo "=== 固定 Tunnel ==="
+          echo "Registered connections: $(grep -c "Registered tunnel connection" /tmp/tunnel.log 2>/dev/null || echo 0)"
+          echo "=== 固定域名入口探测（不打印域名）==="
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${PUBLIC_URL:-https://invalid}/" || true)
+          echo "HTTP ${code}（000 通常表示 DNS 记录尚未添加/生效）"
 
       - name: Keepalive
         env:
           VNC_PW_FROM_SECRET: ${{ env.VNC_PW_FROM_SECRET }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
         run: |
           set -uo pipefail
           deadline=$(( $(date +%s) + 20700 ))
@@ -487,36 +468,13 @@ jobs:
               echo $! > /tmp/websockify.pid
             fi
             if ! kill -0 "$(cat /tmp/tunnel.pid 2>/dev/null || echo 0)" 2>/dev/null; then
-              echo "[keepalive] 重启 cloudflared $(date -u +%FT%TZ)"
-              nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_PORT}" > /tmp/tunnel.log 2>&1 &
+              echo "[keepalive] 重启固定 cloudflared $(date -u +%FT%TZ)"
+              nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN:-}" > /tmp/tunnel.log 2>&1 &
               echo $! > /tmp/tunnel.pid
-              new_url=""
-              for i in $(seq 1 60); do
-                new_url=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
-                [ -n "$new_url" ] && break
+              for i in $(seq 1 45); do
+                grep -q "Registered tunnel connection" /tmp/tunnel.log 2>/dev/null && break
                 sleep 2
               done
-              if [ -n "$new_url" ]; then
-                if [ "${VNC_PW_FROM_SECRET:-0}" = "1" ]; then
-                  new_access="${new_url}/"
-                else
-                  new_access="${new_url}/?password=$(cat /tmp/vnc-password)"
-                fi
-                echo "::warning::VNC 隧道已重建，新地址：${new_access}"
-                {
-                  echo ""
-                  echo "### 隧道重建（$(date -u +%FT%TZ)）"
-                  echo "**新地址**：${new_access}"
-                } >> "$GITHUB_STEP_SUMMARY"
-                if [ -f /tmp/vnc-dep-id ] && [ -n "${GH_TOKEN:-}" ]; then
-                  api="${GITHUB_API_URL:-https://api.github.com}"
-                  curl -fsSL -X POST \
-                    -H "Authorization: Bearer ${GH_TOKEN}" \
-                    -H "Accept: application/vnd.github+json" \
-                    "${api}/repos/${GITHUB_REPOSITORY}/deployments/$(cat /tmp/vnc-dep-id)/statuses" \
-                    -d "{\"state\":\"success\",\"environment_url\":\"${new_access}\",\"description\":\"tor browser vnc (tunnel restarted)\"}" >/dev/null || true
-                fi
-              fi
             fi
             sleep 30
           done
